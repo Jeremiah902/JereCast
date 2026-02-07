@@ -1,0 +1,222 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Models\User;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
+
+class AuthController extends BaseController
+{
+    public function register(Request $request)
+    {
+        try {
+            \Log::info('Registration request:', $request->all());
+            
+            $validator = Validator::make($request->all(), [
+                'name' => 'required|string|max:255',
+                'email' => 'required|string|email|max:255|unique:users',
+                'password' => 'required|string|min:6|confirmed',
+                'role' => 'required|string|in:user,creator',
+                'channel_name' => 'nullable|string|max:100',
+                'channel_description' => 'nullable|string|max:500',
+                'agree_terms' => 'required|accepted',
+            ], [
+                'agree_terms.required' => 'You must agree to the terms and conditions',
+                'role.required' => 'Please select a role (user or creator)',
+                'role.in' => 'Role must be either user or creator',
+            ]);
+
+            if ($validator->fails()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Validation failed',
+                    'errors' => $validator->errors()
+                ], 422);
+            }
+
+            $validated = $validator->validated();
+            $role = $validated['role'];
+            
+            // Handle channel name based on role
+            $channelName = null;
+            if ($role === 'creator') {
+                if (empty($validated['channel_name'])) {
+                    $baseName = Str::slug($validated['name']);
+                    $channelName = $baseName . '-' . rand(100, 999);
+                    
+                    while (User::where('channel_name', $channelName)->exists()) {
+                        $channelName = $baseName . '-' . rand(1000, 9999);
+                    }
+                } else {
+                    $channelName = $validated['channel_name'];
+                    
+                    if (User::where('channel_name', $channelName)->exists()) {
+                        return response()->json([
+                            'success' => false,
+                            'message' => 'Channel name already taken',
+                            'suggestions' => [
+                                $channelName . '-' . rand(100, 999),
+                                $channelName . '-' . rand(100, 999),
+                                $channelName . '-' . rand(100, 999)
+                            ]
+                        ], 422);
+                    }
+                }
+            }
+
+            // Create user
+            $user = User::create([
+                'name' => $validated['name'],
+                'email' => $validated['email'],
+                'password' => Hash::make($validated['password']),
+                'role' => $role,
+                'channel_name' => $channelName,
+                'channel_description' => $validated['channel_description'] ?? null,
+                'status' => 'active',
+                'email_verified_at' => now(),
+            ]);
+
+            $token = $user->createToken('streamflix-mobile')->plainTextToken;
+
+            $userData = [
+                'id' => $user->id,
+                'name' => $user->name,
+                'email' => $user->email,
+                'role' => $user->role,
+                'channel_name' => $user->channel_name,
+                'channel_description' => $user->channel_description,
+                'created_at' => $user->created_at->toDateTimeString(),
+            ];
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Registration successful',
+                'data' => [
+                    'user' => $userData,
+                    'token' => $token,
+                    'token_type' => 'Bearer'
+                ]
+            ], 201);
+
+        } catch (\Exception $e) {
+            \Log::error('Registration error: ' . $e->getMessage());
+            
+            return response()->json([
+                'success' => false,
+                'message' => 'Registration failed',
+                'error' => env('APP_DEBUG') ? $e->getMessage() : 'Something went wrong'
+            ], 500);
+        }
+    }
+
+    public function checkChannel(Request $request)
+    {
+        try {
+            $validator = Validator::make($request->all(), [
+                'channel_name' => 'required|string|max:100',
+            ]);
+
+            if ($validator->fails()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Validation failed',
+                    'errors' => $validator->errors()
+                ], 422);
+            }
+
+            $channelName = $request->channel_name;
+            $exists = User::where('channel_name', $channelName)->exists();
+            
+            $suggestions = [];
+            if ($exists) {
+                $baseName = Str::slug($channelName);
+                for ($i = 1; $i <= 5; $i++) {
+                    $suggestion = $baseName . '-' . rand(100, 999);
+                    if (!User::where('channel_name', $suggestion)->exists()) {
+                        $suggestions[] = $suggestion;
+                    }
+                    if (count($suggestions) >= 3) break;
+                }
+            }
+
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'available' => !$exists,
+                    'channel_name' => $channelName,
+                    'suggestions' => $suggestions
+                ]
+            ]);
+
+        } catch (\Exception $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Check failed',
+                'error' => $e->getMessage()
+            ], 500);
+        }
+    }
+
+    public function login(Request $request)
+    {
+        try {
+            $request->validate([
+                'email' => 'required|email',
+                'password' => 'required',
+            ]);
+
+            $user = User::where('email', $request->email)->first();
+
+            if (!$user || !Hash::check($request->password, $user->password)) {
+                return $this->error('Invalid credentials', [], 401);
+            }
+
+            if ($user->status !== 'active') {
+                return $this->error('Account is not active', [], 403);
+            }
+
+            $user->update(['last_login_at' => now()]);
+
+            $token = $user->createToken('streamflix-mobile')->plainTextToken;
+
+            return $this->success([
+                'user' => $user->makeHidden(['password', 'remember_token']),
+                'token' => $token,
+                'token_type' => 'Bearer',
+            ], 'Login successful');
+
+        } catch (ValidationException $e) {
+            return $this->error('Validation failed', $e->errors(), 422);
+        } catch (\Exception $e) {
+            return $this->error('Login failed: ' . $e->getMessage());
+        }
+    }
+
+    public function logout(Request $request)
+    {
+        try {
+            $request->user()->currentAccessToken()->delete();
+            return $this->success(null, 'Logged out successfully');
+        } catch (\Exception $e) {
+            return $this->error('Logout failed: ' . $e->getMessage());
+        }
+    }
+
+    public function forgotPassword(Request $request)
+    {
+        try {
+            $request->validate(['email' => 'required|email']);
+            
+            return $this->success(null, 'If an account exists, you will receive a password reset email.');
+            
+        } catch (ValidationException $e) {
+            return $this->error('Validation failed', $e->errors(), 422);
+        } catch (\Exception $e) {
+            return $this->error('Password reset failed: ' . $e->getMessage());
+        }
+    }
+}
